@@ -16,9 +16,14 @@ v1genereg/
 ├── archive/                                     # historical scripts (not actively used)
 │   ├── test00/                                  # initial ChromBPNet test runs (toy data)
 │   └── test01/                                  # L2/3 analysis pipeline (early version)
-├── logs/                                        # HPC job logs (gitignored)
 └── data/                                        # input data and results (gitignored)
-    └── results/                                 # output results
+    └── v1l23/                                   # L2/3 analysis data
+        ├── ref/                                 # genome reference (mm10.fa, mm10.chrom.sizes)
+        ├── peaks/                               # peaks_no_blacklist_10col.bed, output_negatives.bed
+        ├── splits/                              # fold_0.json
+        ├── fragments/                           # per-sample ATAC fragment files
+        ├── bias_models/                         # trained bias models
+        └── chrombpnet_models/                   # per-sample ChromBPNet model outputs
 ```
 
 ## Git Branches
