@@ -82,11 +82,11 @@ def initialize_generators(args, mode, parameters, return_coords):
                                     nonpeak_regions=nonpeak_regions,
                                     genome_fasta=args.genome,
                                     batch_size=args.batch_size,
-                                    inputlen=inputlen,                                        
+                                    inputlen=inputlen,
                                     outputlen=outputlen,
                                     max_jitter=max_jitter,
                                     negative_sampling_ratio=negative_sampling_ratio,
-                                    cts_bw_file=args.bigwig,
+                                    cts_bw_files=[args.bigwig],
                                     add_revcomp=add_revcomp,
                                     return_coords=return_coords,
                                     shuffle_at_epoch_start=shuffle_at_epoch_start
