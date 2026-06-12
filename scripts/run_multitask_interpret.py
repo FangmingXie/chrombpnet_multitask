@@ -49,10 +49,11 @@ class SliceTask(tf.keras.layers.Layer):
 def main():
     # Verify make_html.py patch is applied
     import chrombpnet.helpers.generate_reports.make_html as _mh
-    assert '{}modisco_profile/' in inspect.getsource(_mh.qc_report), (
-        "make_html.py requires a one-time manual patch. In qc_report(), change:\n"
-        "  'evaluation/modisco_profile/motifs.html'\n"
-        "→ 'evaluation/{}modisco_profile/motifs.html'.format(fpx)\n"
+    src = inspect.getsource(_mh.qc_report)
+    assert src.count('{}modisco_profile/') >= 2, (
+        "make_html.py requires two patches in qc_report():\n"
+        "  1. file open: 'evaluation/{}modisco_profile/motifs.html'.format(fpx)\n"
+        "  2. image replace: .replace('./', './{}modisco_profile/'.format(fpx))\n"
         f"File: {inspect.getfile(_mh)}"
     )
 
