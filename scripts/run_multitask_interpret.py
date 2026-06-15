@@ -1,3 +1,4 @@
+import argparse
 import os, sys, json, types, subprocess
 sys.path.insert(0, '/data/qlyu/code/chrombpnet_multitask')
 
@@ -19,19 +20,19 @@ GENOME          = os.path.join(PROJECT_ROOT, "data/v1l23/ref/mm10.fa")
 PEAKS           = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/peaks_no_blacklist_10col.bed")
 NONPEAKS        = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/output_negatives.bed")
 SPLITS          = os.path.join(PROJECT_ROOT, "data/v1l23/splits/fold_0.json")
-MODEL_NOBIAS_H5 = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a/models/multitask_chrombpnet_nobias.h5")
-METRICS_JSON    = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a/evaluation/chrombpnet_metrics.json")
-OUTDIR          = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a")
-SUBSAMPLE_PEAKS = os.path.join(OUTDIR, "auxiliary/30K_subsample_peaks.bed")
-MOTIF_TSV       = os.path.join(OUTDIR, "auxiliary/motif_to_pwm.tsv")
-MEME_FILE       = chrombpnet.data.get_default_data_path(DefaultDataFile.motifs_meme)
-NUM_TASKS       = 2
+MEME_FILE = chrombpnet.data.get_default_data_path(DefaultDataFile.motifs_meme)
 SUBSAMPLE_N     = 30000
 BATCH_SIZE      = 64
 OUTPUT_LEN      = 1000
 TN5_MOTIFS      = [["tn5_1","GCACAGTACAGAGCTG"], ["tn5_2","GTGCACAGTTCTAGAGTGTGCAG"],
                    ["tn5_3","CCTCTACACTGTGCAGAA"], ["tn5_4","GCACAGTTCTAGACTGTGCAG"],
                    ["tn5_5","CTGCACAGTGTAGAGTTGTGC"]]
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--samples', nargs='+', required=True)
+    return p.parse_args()
 
 
 class SliceTask(tf.keras.layers.Layer):
@@ -47,6 +48,15 @@ class SliceTask(tf.keras.layers.Layer):
 
 
 def main():
+    args = parse_args()
+    MODEL_TAG       = "multitask_" + "_".join(args.samples)
+    OUTDIR          = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", MODEL_TAG)
+    MODEL_NOBIAS_H5 = os.path.join(OUTDIR, "models/multitask_chrombpnet_nobias.h5")
+    METRICS_JSON    = os.path.join(OUTDIR, "evaluation/chrombpnet_metrics.json")
+    SUBSAMPLE_PEAKS = os.path.join(OUTDIR, "auxiliary/30K_subsample_peaks.bed")
+    MOTIF_TSV       = os.path.join(OUTDIR, "auxiliary/motif_to_pwm.tsv")
+    NUM_TASKS       = len(args.samples)
+
     # Verify make_html.py patch is applied
     import chrombpnet.helpers.generate_reports.make_html as _mh
     src = inspect.getsource(_mh.qc_report)

@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import json
@@ -24,13 +25,6 @@ PEAKS      = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/peaks_no_blacklist_10c
 NONPEAKS   = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/output_negatives.bed")
 SPLITS     = os.path.join(PROJECT_ROOT, "data/v1l23/splits/fold_0.json")
 BIAS       = os.path.join(PROJECT_ROOT, "data/v1l23/bias_models/bias_model_l23/models/l23_bias.h5")
-BW_FILES   = [
-    os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/P6a/auxiliary/data_unstranded.bw"),
-    os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/P21a/auxiliary/data_unstranded.bw"),
-]
-OUTDIR     = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a")
-
-NUM_TASKS = len(BW_FILES)
 
 # ---------------------------------------------------------------------------
 # Model / training hyperparameters (matched to single-task P6a/P21a runs)
@@ -61,12 +55,18 @@ NARROWPEAK_SCHEMA = ["chr", "start", "end", "1", "2", "3", "4", "5", "6", "summi
 # Helpers
 # ---------------------------------------------------------------------------
 
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--samples', nargs='+', required=True)
+    return p.parse_args()
+
+
 def load_regions(bed_file, mode, splits):
     df = pd.read_csv(bed_file, header=None, sep='\t', names=NARROWPEAK_SCHEMA)
     return df[df['chr'].isin(splits[mode])]
 
 
-def make_generator(peak_regions, nonpeak_regions, mode):
+def make_generator(peak_regions, nonpeak_regions, mode, bw_files):
     is_train = (mode == 'train')
     return ChromBPNetBatchGenerator(
         peak_regions=peak_regions,
@@ -77,7 +77,7 @@ def make_generator(peak_regions, nonpeak_regions, mode):
         outputlen=int(MODEL_PARAMS['outputlen']),
         max_jitter=MAX_JITTER if is_train else 0,
         negative_sampling_ratio=NEGATIVE_SAMPLING_RATIO if is_train else 1.0,
-        cts_bw_files=BW_FILES,
+        cts_bw_files=bw_files,
         add_revcomp=is_train,
         return_coords=False,
         shuffle_at_epoch_start=is_train,
@@ -89,6 +89,15 @@ def make_generator(peak_regions, nonpeak_regions, mode):
 # ---------------------------------------------------------------------------
 
 def main():
+    args = parse_args()
+    MODEL_TAG = "multitask_" + "_".join(args.samples)
+    BW_FILES  = [
+        os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", s, "auxiliary/data_unstranded.bw")
+        for s in args.samples
+    ]
+    OUTDIR    = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", MODEL_TAG)
+    NUM_TASKS = len(BW_FILES)
+
     os.makedirs(os.path.join(OUTDIR, 'models'), exist_ok=True)
     output_prefix = os.path.join(OUTDIR, 'models', 'multitask_chrombpnet')
 
@@ -109,8 +118,8 @@ def main():
     valid_nonpeaks = valid_nonpeaks.sample(n=n_valid_nonpeaks, replace=False,
                                            random_state=TRAIN_PARAMS.seed)
 
-    train_gen = make_generator(train_peaks, train_nonpeaks, 'train')
-    valid_gen = make_generator(valid_peaks, valid_nonpeaks, 'valid')
+    train_gen = make_generator(train_peaks, train_nonpeaks, 'train', BW_FILES)
+    valid_gen = make_generator(valid_peaks, valid_nonpeaks, 'valid', BW_FILES)
 
     # Callbacks
     checkpointer = tfcallbacks.ModelCheckpoint(

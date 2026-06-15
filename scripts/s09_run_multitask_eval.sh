@@ -17,4 +17,4 @@ if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
 fi
 echo "Using CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 
-python "$SCRIPT"
+python "$SCRIPT" --samples P6a P21a

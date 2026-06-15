@@ -1,15 +1,25 @@
+import argparse
 import os, sys, json, types, inspect
 sys.path.insert(0, '/data/qlyu/code/chrombpnet_multitask')
 
 from chrombpnet.helpers.generate_reports import make_html
 
 PROJECT_ROOT = "/data/qlyu/project/v1genereg"
-METRICS_JSON = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a/evaluation/chrombpnet_metrics.json")
-OUTDIR       = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a")
-NUM_TASKS    = 2
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--samples', nargs='+', required=True)
+    return p.parse_args()
 
 
 def main():
+    args = parse_args()
+    MODEL_TAG    = "multitask_" + "_".join(args.samples)
+    OUTDIR       = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", MODEL_TAG)
+    METRICS_JSON = os.path.join(OUTDIR, "evaluation/chrombpnet_metrics.json")
+    NUM_TASKS    = len(args.samples)
+
     import chrombpnet.helpers.generate_reports.make_html as _mh
     src = inspect.getsource(_mh.qc_report)
     assert src.count('{}modisco_profile/') >= 2, (

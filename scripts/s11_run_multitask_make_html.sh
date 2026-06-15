@@ -7,4 +7,4 @@ conda activate chrombpnet_mt
 SCRIPT="scripts/run_multitask_make_html.py"
 [[ -f "$SCRIPT" ]] || { echo "ERROR: $SCRIPT not found"; exit 1; }
 
-python "$SCRIPT"
+python "$SCRIPT" --samples P6a P21a

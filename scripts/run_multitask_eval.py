@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import json
@@ -22,14 +23,6 @@ PEAKS    = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/peaks_no_blacklist_10col
 NONPEAKS = os.path.join(PROJECT_ROOT, "data/v1l23/peaks/output_negatives.bed")
 SPLITS   = os.path.join(PROJECT_ROOT, "data/v1l23/splits/fold_0.json")
 GENOME   = os.path.join(PROJECT_ROOT, "data/v1l23/ref/mm10.fa")
-BW_FILES = [
-    os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/P6a/auxiliary/data_unstranded.bw"),
-    os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/P21a/auxiliary/data_unstranded.bw"),
-]
-MODEL_H5 = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a/models/multitask_chrombpnet.h5")
-OUTDIR   = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models/multitask_P6a_P21a")
-
-NUM_TASKS = len(BW_FILES)
 
 # ---------------------------------------------------------------------------
 # Data / evaluation hyperparameters
@@ -45,12 +38,18 @@ NARROWPEAK_SCHEMA = ["chr", "start", "end", "1", "2", "3", "4", "5", "6", "summi
 # Helpers
 # ---------------------------------------------------------------------------
 
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--samples', nargs='+', required=True)
+    return p.parse_args()
+
+
 def load_regions(bed_file, mode, splits):
     df = pd.read_csv(bed_file, header=None, sep='\t', names=NARROWPEAK_SCHEMA)
     return df[df['chr'].isin(splits[mode])]
 
 
-def make_test_generator(peak_regions, nonpeak_regions):
+def make_test_generator(peak_regions, nonpeak_regions, bw_files):
     return ChromBPNetBatchGenerator(
         peak_regions=peak_regions,
         nonpeak_regions=nonpeak_regions,
@@ -60,7 +59,7 @@ def make_test_generator(peak_regions, nonpeak_regions):
         outputlen=OUTPUTLEN,
         max_jitter=0,
         negative_sampling_ratio=NEGATIVE_SAMPLING_RATIO,
-        cts_bw_files=BW_FILES,
+        cts_bw_files=bw_files,
         add_revcomp=False,
         return_coords=False,
         shuffle_at_epoch_start=False,
@@ -73,26 +72,26 @@ def softmax(x):
     return e / e.sum(axis=1, keepdims=True)
 
 
-def evaluate_model(model, test_peaks, test_nonpeaks, eval_dir):
+def evaluate_model(model, test_peaks, test_nonpeaks, eval_dir, bw_files, num_tasks):
     os.makedirs(eval_dir, exist_ok=True)
-    test_gen = make_test_generator(test_peaks, test_nonpeaks)
+    test_gen = make_test_generator(test_peaks, test_nonpeaks, bw_files)
 
-    all_true_profile = [[] for _ in range(NUM_TASKS)]
-    all_pred_profile = [[] for _ in range(NUM_TASKS)]
-    all_true_counts  = [[] for _ in range(NUM_TASKS)]
-    all_pred_counts  = [[] for _ in range(NUM_TASKS)]
+    all_true_profile = [[] for _ in range(num_tasks)]
+    all_pred_profile = [[] for _ in range(num_tasks)]
+    all_true_counts  = [[] for _ in range(num_tasks)]
+    all_pred_counts  = [[] for _ in range(num_tasks)]
 
     for idx in range(len(test_gen)):
         X, targets = test_gen[idx]
         preds = model.predict_on_batch(X)
-        for i in range(NUM_TASKS):
+        for i in range(num_tasks):
             all_true_profile[i].append(targets[f'profile_task_{i}'])
             all_pred_profile[i].append(softmax(preds[i]))
             all_true_counts[i].append(targets[f'counts_task_{i}'][:, 0])
-            all_pred_counts[i].append(preds[NUM_TASKS + i][:, 0])
+            all_pred_counts[i].append(preds[num_tasks + i][:, 0])
 
     metrics_dict = {"counts_metrics": {}, "profile_metrics": {}}
-    for i in range(NUM_TASKS):
+    for i in range(num_tasks):
         true_prof = np.concatenate(all_true_profile[i])
         pred_prof = np.concatenate(all_pred_profile[i])
         true_cts  = np.concatenate(all_true_counts[i])
@@ -122,6 +121,16 @@ def evaluate_model(model, test_peaks, test_nonpeaks, eval_dir):
 # ---------------------------------------------------------------------------
 
 def main():
+    args = parse_args()
+    MODEL_TAG = "multitask_" + "_".join(args.samples)
+    BW_FILES  = [
+        os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", s, "auxiliary/data_unstranded.bw")
+        for s in args.samples
+    ]
+    OUTDIR    = os.path.join(PROJECT_ROOT, "data/v1l23/chrombpnet_models", MODEL_TAG)
+    MODEL_H5  = os.path.join(OUTDIR, "models/multitask_chrombpnet.h5")
+    NUM_TASKS = len(BW_FILES)
+
     get_custom_objects().update({"multinomial_nll": multinomial_nll, "tf": tf})
     model = load_model(MODEL_H5, compile=False)
     print(f"Loaded model from {MODEL_H5}")
@@ -130,7 +139,7 @@ def main():
     test_peaks    = load_regions(PEAKS,    'test', splits)
     test_nonpeaks = load_regions(NONPEAKS, 'test', splits)
 
-    evaluate_model(model, test_peaks, test_nonpeaks, os.path.join(OUTDIR, 'evaluation'))
+    evaluate_model(model, test_peaks, test_nonpeaks, os.path.join(OUTDIR, 'evaluation'), BW_FILES, NUM_TASKS)
 
 
 if __name__ == '__main__':
