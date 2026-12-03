@@ -72,6 +72,48 @@ def bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks=1):
     return model
 
 
+def add_temporal_regularisation(model, adjacency, lam):
+    """Penalise directional divergence between adjacent-timepoint task heads."""
+    if lam < 0.0:
+        raise ValueError(f"temporal_reg_lambda must be >= 0, got {lam}")
+    if lam == 0.0 or not adjacency:
+        return
+    inner = model.get_layer("model_wo_bias")
+    if not isinstance(inner, tf.keras.Model):
+        raise TypeError(f"Expected 'model_wo_bias' to be a tf.keras.Model, got {type(inner)}")
+    try:
+        prof_kernel   = inner.get_layer('wo_bias_bpnet_prof_out_precrop').kernel
+        counts_kernel = inner.get_layer('wo_bias_bpnet_logcount_predictions').kernel
+    except ValueError as e:
+        available = [l.name for l in inner.layers]
+        raise ValueError(f"Temporal regularisation: layer not found — {e}. Available: {available}")
+
+    num_tasks = prof_kernel.shape[-1]
+    for i, j in adjacency:
+        if not (0 <= i < num_tasks and 0 <= j < num_tasks):
+            raise ValueError(f"Adjacency pair ({i},{j}) out of range for num_tasks={num_tasks}")
+
+    eps = 1e-8
+
+    def _reg_fn():
+        terms = []
+        for i, j in adjacency:
+            pi = tf.reshape(prof_kernel[..., i], [-1])
+            pj = tf.reshape(prof_kernel[..., j], [-1])
+            prof_term = tf.reduce_sum(tf.square(
+                pi / (tf.norm(pi) + eps) - pj / (tf.norm(pj) + eps)
+            ))
+            ci = counts_kernel[:, i]
+            cj = counts_kernel[:, j]
+            counts_term = tf.reduce_sum(tf.square(
+                ci / (tf.norm(ci) + eps) - cj / (tf.norm(cj) + eps)
+            ))
+            terms.append(prof_term + counts_term)
+        return lam * tf.add_n(terms)
+
+    model.add_loss(_reg_fn)
+
+
 def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
 
     assert "bias_model_path" in model_params.keys()
@@ -130,6 +172,10 @@ def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
     losses.update({f'counts_task_{i}': 'mse' for i in range(num_tasks)})
     loss_weights = {f'profile_task_{i}': 1.0 for i in range(num_tasks)}
     loss_weights.update({f'counts_task_{i}': counts_loss_weight for i in range(num_tasks)})
+
+    temporal_lam  = float(model_params.get('temporal_reg_lambda', 0.0))
+    temporal_adj  = model_params.get('temporal_adjacency', [])
+    add_temporal_regularisation(model, temporal_adj, temporal_lam)
 
     model.compile(optimizer=Adam(learning_rate=args.learning_rate),
                   loss=losses,
