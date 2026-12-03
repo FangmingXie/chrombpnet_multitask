@@ -1,6 +1,9 @@
 import numpy as np
 from tensorflow.keras.backend import int_shape
-from tensorflow.keras.layers import Input, Cropping1D, add, Conv1D, GlobalAvgPool1D, Dense, Add, Concatenate, Lambda
+from tensorflow.keras.layers import Input, Cropping1D, add, Conv1D, GlobalAvgPool1D, Dense, Add, Concatenate, Lambda, Activation
+from chrombpnet.training.models.film_layers import (
+    TileConditions, UntileConditions, SqueezeLast, ConditionEmbedding, FiLM
+)
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.models import Model
 from chrombpnet.training.utils.losses import multinomial_nll
@@ -22,28 +25,52 @@ def load_pretrained_bias(model_hdf5):
     return pretrained_bias_model
 
 
-def bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks=1):
+CONDITIONING_MODES = ('heads', 'film_all', 'film_output')
+
+
+def bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks=1,
+                conditioning='heads', embed_dim=8, task=None):
+    """Accessibility (no-bias) model.
+
+    conditioning:
+      'heads'       — shared trunk, one profile/counts head per task (num_tasks output channels).
+      'film_all'    — one shared head; a learned task embedding modulates every conv layer via FiLM
+                      (Conv1D -> FiLM -> ReLU), plan 10.
+      'film_output' — one shared head; FiLM only on the tower output, before the head.
+    task: None -> all tasks, outputs profile [B, L, T], counts [B, T] (FiLM modes tile the batch to B*T).
+          i    -> FiLM modes only: condition i baked in, outputs profile [B, L], counts [B]
+                  (same contract as the SliceTask models used for interpretation).
+    """
+    if conditioning not in CONDITIONING_MODES:
+        raise ValueError(f"conditioning must be one of {CONDITIONING_MODES}, got {conditioning!r}")
+    film = conditioning != 'heads'
+    if task is not None and not film:
+        raise ValueError("task=i is only supported for FiLM conditioning; use SliceTask for 'heads'")
+    film_trunk = conditioning == 'film_all'
+    tiled = film and task is None
+    n_out = 1 if film else num_tasks
 
     conv1_kernel_size = 21
     profile_kernel_size = 75
 
     inp = Input(shape=(sequence_len, 4), name='sequence')
+    x = TileConditions(num_tasks, name='wo_bias_tile_conditions')(inp) if tiled else inp
+    if film:
+        c = ConditionEmbedding(num_tasks, embed_dim, task=task, name='wo_bias_condition_embedding')(inp)
 
-    x = Conv1D(filters,
-               kernel_size=conv1_kernel_size,
-               padding='valid',
-               activation='relu',
-               name='wo_bias_bpnet_1st_conv')(inp)
+    def conv_block(h, name, film_name, **conv_kwargs):
+        if not film_trunk:
+            return Conv1D(filters, padding='valid', activation='relu', name=name, **conv_kwargs)(h)
+        h = Conv1D(filters, padding='valid', activation=None, name=name, **conv_kwargs)(h)
+        h = FiLM(name=film_name)([h, c])
+        return Activation('relu', name=film_name + '_relu')(h)
+
+    x = conv_block(x, 'wo_bias_bpnet_1st_conv', 'wo_bias_film_0', kernel_size=conv1_kernel_size)
 
     layer_names = [str(i) for i in range(1, n_dil_layers + 1)]
     for i in range(1, n_dil_layers + 1):
-        conv_layer_name = 'wo_bias_bpnet_{}conv'.format(layer_names[i - 1])
-        conv_x = Conv1D(filters,
-                        kernel_size=3,
-                        padding='valid',
-                        activation='relu',
-                        dilation_rate=2 ** i,
-                        name=conv_layer_name)(x)
+        conv_x = conv_block(x, 'wo_bias_bpnet_{}conv'.format(layer_names[i - 1]), f'wo_bias_film_{i}',
+                            kernel_size=3, dilation_rate=2 ** i)
 
         x_len = int_shape(x)[1]
         conv_x_len = int_shape(conv_x)[1]
@@ -52,8 +79,11 @@ def bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks=1):
         x = Cropping1D((x_len - conv_x_len) // 2, name="wo_bias_bpnet_{}crop".format(layer_names[i - 1]))(x)
         x = add([conv_x, x])
 
-    # Profile head: [batch, out_pred_len, num_tasks] — kept 3D for per-task slicing
-    prof_out_precrop = Conv1D(filters=num_tasks,
+    if conditioning == 'film_output':
+        x = FiLM(name='wo_bias_film_out')([x, c])
+
+    # Profile head: [N, out_pred_len, n_out]
+    prof_out_precrop = Conv1D(filters=n_out,
                               kernel_size=profile_kernel_size,
                               padding='valid',
                               name='wo_bias_bpnet_prof_out_precrop')(x)
@@ -64,12 +94,40 @@ def bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks=1):
 
     profile_out = Cropping1D(cropsize, name='wo_bias_bpnet_logits_profile_predictions')(prof_out_precrop)
 
-    # Counts head: [batch, num_tasks]
+    # Counts head: [N, n_out]
     gap_combined_conv = GlobalAvgPool1D(name='gap')(x)
-    count_out = Dense(num_tasks, name="wo_bias_bpnet_logcount_predictions")(gap_combined_conv)
+    count_out = Dense(n_out, name="wo_bias_bpnet_logcount_predictions")(gap_combined_conv)
+
+    if tiled:
+        profile_out = UntileConditions(num_tasks, name='wo_bias_untile_profile')(profile_out)  # [B, L, T]
+        count_out = UntileConditions(num_tasks, name='wo_bias_untile_counts')(count_out)        # [B, T]
+    elif task is not None:
+        profile_out = SqueezeLast(name='wo_bias_squeeze_profile')(profile_out)  # [B, L]
+        count_out = SqueezeLast(name='wo_bias_squeeze_counts')(count_out)        # [B]
 
     model = Model(inputs=[inp], outputs=[profile_out, count_out], name="model_wo_bias")
     return model
+
+
+def model_params_architecture(model_params):
+    """Architecture kwargs for bpnet_model() from a MODEL_PARAMS dict."""
+    return dict(filters=int(model_params['filters']),
+                n_dil_layers=int(model_params['n_dil_layers']),
+                sequence_len=int(model_params['inputlen']),
+                out_pred_len=int(model_params['outputlen']),
+                conditioning=model_params.get('conditioning', 'heads'),
+                embed_dim=int(model_params.get('embed_dim', 8)))
+
+
+def build_single_task_nobias(model_params, num_tasks, task, weights_h5):
+    """No-bias model for one condition of a FiLM model, weights copied by layer name from weights_h5
+    (the trained *_nobias.h5). Outputs profile [B, L], counts [B]."""
+    arch = model_params_architecture(model_params)
+    if arch['conditioning'] == 'heads':
+        raise ValueError("build_single_task_nobias is for FiLM models; use SliceTask for 'heads'")
+    m = bpnet_model(num_tasks=num_tasks, task=task, **arch)
+    m.load_weights(weights_h5, by_name=True)
+    return m
 
 
 def add_temporal_regularisation(model, adjacency, lam):
@@ -117,20 +175,26 @@ def add_temporal_regularisation(model, adjacency, lam):
 def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
 
     assert "bias_model_path" in model_params.keys()
-    filters = int(model_params['filters'])
-    n_dil_layers = int(model_params['n_dil_layers'])
     counts_loss_weight = float(model_params['counts_loss_weight'])
     bias_model_path = model_params['bias_model_path']
-    sequence_len = int(model_params['inputlen'])
-    out_pred_len = int(model_params['outputlen'])
+    arch = model_params_architecture(model_params)
+    sequence_len = arch['sequence_len']
+    out_pred_len = arch['out_pred_len']
 
-    bias_model = load_pretrained_bias(bias_model_path)
-    bpnet_model_wo_bias = bpnet_model(filters, n_dil_layers, sequence_len, out_pred_len, num_tasks)
+    temporal_lam  = float(model_params.get('temporal_reg_lambda', 0.0))
+    temporal_adj  = model_params.get('temporal_adjacency', [])
+    if arch['conditioning'] != 'heads' and temporal_lam > 0.0:
+        raise ValueError(f"temporal_reg_lambda={temporal_lam} requires per-task heads, "
+                         f"but conditioning={arch['conditioning']!r} has one shared head")
 
+    # Seed before building so the no-bias weights are initialised reproducibly.
     seed = args.seed
     np.random.seed(seed)
     tf.random.set_seed(seed)
     rn.seed(seed)
+
+    bias_model = load_pretrained_bias(bias_model_path)
+    bpnet_model_wo_bias = bpnet_model(num_tasks=num_tasks, **arch)
 
     inp = Input(shape=(sequence_len, 4), name='sequence')
 
@@ -173,8 +237,6 @@ def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
     loss_weights = {f'profile_task_{i}': 1.0 for i in range(num_tasks)}
     loss_weights.update({f'counts_task_{i}': counts_loss_weight for i in range(num_tasks)})
 
-    temporal_lam  = float(model_params.get('temporal_reg_lambda', 0.0))
-    temporal_adj  = model_params.get('temporal_adjacency', [])
     add_temporal_regularisation(model, temporal_adj, temporal_lam)
 
     model.compile(optimizer=Adam(learning_rate=args.learning_rate),
