@@ -63,12 +63,14 @@ def get_footprint_for_motif(seqs, motif, model, inputlen, batch_size):
 
     # midpoint of motif is the midpoint of sequence
     pred_output=model.predict(w_mot_seqs, batch_size=batch_size, verbose=True)
-    footprint_for_motif_fwd = softmax(pred_output[0])*(np.exp(pred_output[1])-1)
+    counts_fwd = pred_output[1] if pred_output[1].ndim > 1 else pred_output[1][:, np.newaxis]
+    footprint_for_motif_fwd = softmax(pred_output[0])*(np.exp(counts_fwd)-1)
 
     # reverse complement the sequence
     w_mot_seqs_revc = w_mot_seqs[:, ::-1, ::-1]
     pred_output_rev=model.predict(w_mot_seqs_revc, batch_size=batch_size, verbose=True)
-    footprint_for_motif_rev = softmax(pred_output_rev[0])*(np.exp(pred_output_rev[1])-1)
+    counts_rev = pred_output_rev[1] if pred_output_rev[1].ndim > 1 else pred_output_rev[1][:, np.newaxis]
+    footprint_for_motif_rev = softmax(pred_output_rev[0])*(np.exp(counts_rev)-1)
 
     # add fwd sequence predictions and reverse sesquence predictions (not we flip the rev predictions)
     counts_for_motif = np.exp(pred_output_rev[1]) - 1 + np.exp(pred_output[1]) - 1
