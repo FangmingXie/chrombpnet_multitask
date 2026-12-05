@@ -1,8 +1,12 @@
 from tensorflow import keras
-from chrombpnet.training.utils import augment
 from chrombpnet.training.utils import data_utils
 import numpy as np
 import math
+
+
+def take_rows(A, rows, starts, width):
+    """A[rows[k], starts[k] : starts[k] + width] for every k, without copying the unselected rows."""
+    return A[rows[:, None], starts[:, None] + np.arange(width)]
 
 
 def subsample_nonpeak_data(nonpeak_seqs, nonpeak_cts_list, nonpeak_coords, peak_data_size, negative_sampling_ratio):
@@ -24,11 +28,18 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
     delta_pairs: task pairs (i, j) for the difference loss. Adds targets 'delta_counts_i_j' = observed log counts of
     task i minus task j, and per-output sample weights: 1 everywhere, except the delta outputs, which are weighted
     1 for peaks and 0 for non-peaks (their difference is noise around zero).
+
+    oversample_diff: each epoch, draw the top `oversample_top_frac` most differential peaks this many times (1 = off).
+    A peak's differential score is the largest |observed log-count difference| between adjacent tasks (tasks are in
+    chronological order), median-centred over peaks, on the central outputlen window; it is ranked within this
+    generator's own peaks, so a training generator ranks training chromosomes only. The number of non-peaks per epoch
+    stays tied to the number of distinct peaks.
     """
 
     def __init__(self, peak_regions, nonpeak_regions, genome_fasta, batch_size,
                  inputlen, outputlen, max_jitter, negative_sampling_ratio,
-                 cts_bw_files, add_revcomp, return_coords, shuffle_at_epoch_start, delta_pairs=()):
+                 cts_bw_files, add_revcomp, return_coords, shuffle_at_epoch_start, delta_pairs=(),
+                 oversample_diff=1, oversample_top_frac=0.25):
 
         assert isinstance(cts_bw_files, list), f"cts_bw_files must be a list, got {type(cts_bw_files)}"
         if delta_pairs and return_coords:
@@ -51,6 +62,7 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
             if not (0 <= i < self.num_tasks and 0 <= j < self.num_tasks and i != j):
                 raise ValueError(f"delta pair ({i}, {j}) invalid for {self.num_tasks} tasks")
         self.delta_pairs = list(delta_pairs)
+        self.peak_draws = self._peak_draws(oversample_diff, oversample_top_frac, outputlen)
 
         self.negative_sampling_ratio = negative_sampling_ratio
         self.inputlen = inputlen
@@ -65,15 +77,42 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
     def __len__(self):
         return math.ceil(self.seqs.shape[0] / self.batch_size)
 
-    def _apply_crop_multi(self, seqs, cts_list, coords):
-        """Random crop with the same per-example offsets applied to seqs and all task cts arrays."""
+    def _peak_draws(self, factor, top_frac, outputlen):
+        """Peak row indices drawn each epoch: every peak once, plus the most differential ones factor - 1 more times."""
+        if not (isinstance(factor, int) and factor >= 1):
+            raise ValueError(f"oversample_diff must be an integer >= 1, got {factor!r}")
+        if self.peak_seqs is None:
+            if factor > 1:
+                raise ValueError("oversample_diff needs peaks")
+            return None
+        n = len(self.peak_seqs)
+        if factor == 1:
+            return np.arange(n)
+        if not (0.0 < top_frac < 1.0):
+            raise ValueError(f"oversample_top_frac must be in (0, 1), got {top_frac}")
+        if self.num_tasks < 2:
+            raise ValueError("oversample_diff needs at least two tasks")
+        off = (self.peak_cts_list[0].shape[1] - outputlen) // 2
+        logc = np.stack([np.log1p(c[:, off:off + outputlen].sum(-1)) for c in self.peak_cts_list])  # [T, n]
+        delta = logc[1:] - logc[:-1]                                                               # adjacent pairs
+        score = np.abs(delta - np.median(delta, axis=1, keepdims=True)).max(axis=0)
+        top = np.flatnonzero(score >= np.quantile(score, 1.0 - top_frac))
+        print(f"Oversampling {len(top)} of {n} peaks (top {top_frac:.0%} by adjacent |delta log counts|, "
+              f"score >= {score[top].min():.3f}) x{factor}: {n + (factor - 1) * len(top)} peak draws per epoch")
+        return np.concatenate([np.arange(n)] + [top] * (factor - 1))
+
+    def _apply_crop_multi(self, seqs, cts_list, coords, rows=None):
+        """Random crop with the same per-example offsets applied to seqs and all task cts arrays.
+        rows: which rows to draw (repeats allowed); default all, once each."""
+        if rows is None:
+            rows = np.arange(seqs.shape[0])
         max_start = seqs.shape[1] - self.inputlen
-        starts = np.random.choice(range(max_start + 1), size=seqs.shape[0], replace=True)
+        starts = np.random.choice(range(max_start + 1), size=len(rows), replace=True)
 
-        cropped_seqs = augment.take_per_row(seqs, starts, self.inputlen)
-        cropped_cts_list = [augment.take_per_row(cts, starts, self.outputlen) for cts in cts_list]
+        cropped_seqs = take_rows(seqs, rows, starts, self.inputlen)
+        cropped_cts_list = [take_rows(cts, rows, starts, self.outputlen) for cts in cts_list]
 
-        new_coords = coords.copy()
+        new_coords = coords[rows].copy()
         new_coords[:, 1] = new_coords[:, 1].astype(int) + starts
 
         return cropped_seqs, cropped_cts_list, new_coords
@@ -102,7 +141,7 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
     def crop_revcomp_data(self):
         if (self.peak_seqs is not None) and (self.nonpeak_seqs is not None):
             cropped_peak_seqs, cropped_peak_cts_list, cropped_peak_coords = self._apply_crop_multi(
-                self.peak_seqs, self.peak_cts_list, self.peak_coords
+                self.peak_seqs, self.peak_cts_list, self.peak_coords, self.peak_draws
             )
 
             if self.negative_sampling_ratio < 1.0:
@@ -121,7 +160,7 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
 
         elif self.peak_seqs is not None:
             self.seqs, self.cts_list, self.coords = self._apply_crop_multi(
-                self.peak_seqs, self.peak_cts_list, self.peak_coords
+                self.peak_seqs, self.peak_cts_list, self.peak_coords, self.peak_draws
             )
 
         elif self.nonpeak_seqs is not None:
