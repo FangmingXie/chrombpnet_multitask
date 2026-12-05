@@ -20,13 +20,19 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
     cts_bw_files: list of bigwig paths, one per task.
     Returns targets as a dict keyed by 'profile_task_i' and 'counts_task_i'.
     The same random crop and reverse-complement augmentation is applied across all tasks.
+
+    delta_pairs: task pairs (i, j) for the difference loss. Adds targets 'delta_counts_i_j' = observed log counts of
+    task i minus task j, and per-output sample weights: 1 everywhere, except the delta outputs, which are weighted
+    1 for peaks and 0 for non-peaks (their difference is noise around zero).
     """
 
     def __init__(self, peak_regions, nonpeak_regions, genome_fasta, batch_size,
                  inputlen, outputlen, max_jitter, negative_sampling_ratio,
-                 cts_bw_files, add_revcomp, return_coords, shuffle_at_epoch_start):
+                 cts_bw_files, add_revcomp, return_coords, shuffle_at_epoch_start, delta_pairs=()):
 
         assert isinstance(cts_bw_files, list), f"cts_bw_files must be a list, got {type(cts_bw_files)}"
+        if delta_pairs and return_coords:
+            raise ValueError("delta_pairs and return_coords cannot be combined (sample weights take the third slot)")
 
         (peak_seqs, peak_cts_list, peak_coords,
          nonpeak_seqs, nonpeak_cts_list, nonpeak_coords) = data_utils.load_data(
@@ -41,6 +47,10 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
         self.nonpeak_cts_list = nonpeak_cts_list
         self.nonpeak_coords = nonpeak_coords
         self.num_tasks = len(cts_bw_files)
+        for i, j in delta_pairs:
+            if not (0 <= i < self.num_tasks and 0 <= j < self.num_tasks and i != j):
+                raise ValueError(f"delta pair ({i}, {j}) invalid for {self.num_tasks} tasks")
+        self.delta_pairs = list(delta_pairs)
 
         self.negative_sampling_ratio = negative_sampling_ratio
         self.inputlen = inputlen
@@ -139,6 +149,14 @@ class ChromBPNetBatchGenerator(keras.utils.Sequence):
             targets[f'profile_task_{i}'] = batch_cts
             targets[f'counts_task_{i}'] = np.log(1 + batch_cts.sum(-1, keepdims=True))
 
+        if self.delta_pairs:
+            is_peak = (batch_coords[:, 3].astype(int) == 1).astype(np.float32)
+            weights = {k: np.ones(len(batch_seq), dtype=np.float32) for k in targets}
+            for i, j in self.delta_pairs:
+                name = f'delta_counts_{i}_{j}'
+                targets[name] = targets[f'counts_task_{i}'] - targets[f'counts_task_{j}']
+                weights[name] = is_peak
+            return (batch_seq, targets, weights)
         if self.return_coords:
             return (batch_seq, targets, batch_coords)
         else:

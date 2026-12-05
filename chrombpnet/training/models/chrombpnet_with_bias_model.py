@@ -1,6 +1,6 @@
 import numpy as np
 from tensorflow.keras.backend import int_shape
-from tensorflow.keras.layers import Input, Cropping1D, add, Conv1D, GlobalAvgPool1D, Dense, Add, Concatenate, Lambda, Activation
+from tensorflow.keras.layers import Input, Cropping1D, add, Conv1D, GlobalAvgPool1D, Dense, Add, Concatenate, Lambda, Activation, Subtract
 from chrombpnet.training.models.film_layers import (
     TileConditions, UntileConditions, SqueezeLast, ConditionEmbedding, FiLM
 )
@@ -172,6 +172,10 @@ def add_temporal_regularisation(model, adjacency, lam):
     model.add_loss(_reg_fn)
 
 
+def delta_output_name(i, j):
+    return f'delta_counts_{i}_{j}'
+
+
 def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
 
     assert "bias_model_path" in model_params.keys()
@@ -183,6 +187,11 @@ def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
 
     temporal_lam  = float(model_params.get('temporal_reg_lambda', 0.0))
     temporal_adj  = model_params.get('temporal_adjacency', [])
+    delta_weight  = float(model_params.get('delta_loss_weight', 0.0))
+    if delta_weight < 0.0:
+        raise ValueError(f"delta_loss_weight must be >= 0, got {delta_weight}")
+    if delta_weight > 0.0 and not temporal_adj:
+        raise ValueError("delta_loss_weight > 0 needs temporal_adjacency (the task pairs whose difference is fit)")
     if arch['conditioning'] != 'heads' and temporal_lam > 0.0:
         raise ValueError(f"temporal_reg_lambda={temporal_lam} requires per-task heads, "
                          f"but conditioning={arch['conditioning']!r} has one shared head")
@@ -230,12 +239,23 @@ def getModelGivenModelOptionsAndWeightInits(args, model_params, num_tasks=1):
                            name=f'counts_task_{i}')(concat_counts)
         counts_outputs.append(count_out)
 
-    model = Model(inputs=[inp], outputs=profile_outputs + counts_outputs)
+    # Difference loss (optional): one extra output per adjacent pair, predicted log counts of task i minus task j,
+    # fit by MSE to the observed difference (targets and peak-only sample weights from the batch generator).
+    # Appended after the standard outputs, so [profiles..., counts...] keeps its order for downstream code.
+    delta_outputs = []
+    if delta_weight > 0.0:
+        delta_outputs = [Subtract(name=delta_output_name(i, j))([counts_outputs[i], counts_outputs[j]])
+                         for i, j in temporal_adj]
+
+    model = Model(inputs=[inp], outputs=profile_outputs + counts_outputs + delta_outputs)
 
     losses = {f'profile_task_{i}': multinomial_nll for i in range(num_tasks)}
     losses.update({f'counts_task_{i}': 'mse' for i in range(num_tasks)})
     loss_weights = {f'profile_task_{i}': 1.0 for i in range(num_tasks)}
     loss_weights.update({f'counts_task_{i}': counts_loss_weight for i in range(num_tasks)})
+    if delta_weight > 0.0:
+        losses.update({delta_output_name(i, j): 'mse' for i, j in temporal_adj})
+        loss_weights.update({delta_output_name(i, j): delta_weight for i, j in temporal_adj})
 
     add_temporal_regularisation(model, temporal_adj, temporal_lam)
 
